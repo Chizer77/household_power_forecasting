@@ -6,7 +6,7 @@ PROJECT_DIR = Path(__file__).resolve().parents[1]
 if str(PROJECT_DIR) not in sys.path:
     sys.path.insert(0, str(PROJECT_DIR))
 
-from preprocessing.weather_monthly import build_monthly_weather
+from preprocess.weather_monthly import build_monthly_weather
 from scripts.paths import MONTHLY_WEATHER_PATH, RAW_WEATHER_PATH
 
 
@@ -37,4 +37,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

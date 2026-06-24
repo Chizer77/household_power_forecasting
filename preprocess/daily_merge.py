@@ -35,17 +35,16 @@ def _add_calendar_features(data: pd.DataFrame) -> pd.DataFrame:
     enriched_data = data.copy()
     day_of_year = enriched_data["date"].dt.dayofyear
     month_number = enriched_data["date"].dt.month
+    days_in_year = enriched_data["date"].dt.is_leap_year.map({True: 366, False: 365})
 
     enriched_data["day_of_week"] = enriched_data["date"].dt.dayofweek
     enriched_data["is_weekend"] = enriched_data["day_of_week"].isin([5, 6]).astype(int)
     enriched_data["month"] = month_number
     enriched_data["day_of_year"] = day_of_year
 
-    # 周期编码保留首尾相接关系，后续窗口构造阶段再决定是否喂给模型。
-    enriched_data["sin_day_of_year"] = (2 * math.pi * day_of_year / 365.25).map(math.sin)
-    enriched_data["cos_day_of_year"] = (2 * math.pi * day_of_year / 365.25).map(math.cos)
+    enriched_data["sin_day_of_year"] = (2 * math.pi * day_of_year / days_in_year).map(math.sin)
+    enriched_data["cos_day_of_year"] = (2 * math.pi * day_of_year / days_in_year).map(math.cos)
     enriched_data["sin_month"] = (2 * math.pi * month_number / 12).map(math.sin)
     enriched_data["cos_month"] = (2 * math.pi * month_number / 12).map(math.cos)
 
     return enriched_data
-

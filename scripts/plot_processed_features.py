@@ -70,7 +70,7 @@ def _require_file(path: Path) -> None:
         return
 
     raise FileNotFoundError(
-        f"Missing input file: {path}. Run preprocessing scripts before plotting."
+        f"Missing input file: {path}. Run preprocess scripts before plotting."
     )
 
 

@@ -6,7 +6,7 @@ PROJECT_DIR = Path(__file__).resolve().parents[1]
 if str(PROJECT_DIR) not in sys.path:
     sys.path.insert(0, str(PROJECT_DIR))
 
-from preprocessing.daily_merge import build_daily_merged
+from preprocess.daily_merge import build_daily_merged
 from scripts.paths import (
     DAILY_MERGED_PATH,
     DAILY_POWER_PATH,

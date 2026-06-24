@@ -3,6 +3,7 @@ from pathlib import Path
 import pandas as pd
 
 
+MINUTES_PER_DAY = 1440
 POWER_COLUMNS = [
     "Date",
     "Time",
@@ -25,13 +26,20 @@ NUMERIC_POWER_COLUMNS = [
     "Sub_metering_3",
 ]
 
+POWER_TO_ENERGY_COLUMNS = ["global_active_power", "global_reactive_power"]
+WH_TO_KWH_COLUMNS = [
+    "sub_metering_1",
+    "sub_metering_2",
+    "sub_metering_3",
+    "sub_metering_remainder",
+]
+
 
 def build_daily_power(input_path: Path, output_path: Path) -> pd.DataFrame:
     """Aggregate minute-level household power data into daily rows."""
     power_data = _load_power_data(input_path)
     power_data = _interpolate_missing_power_values(power_data)
 
-    # 先在分钟级计算剩余分表，避免日汇总后混入单位换算误差。
     power_data["Sub_metering_remainder"] = (
         power_data["Global_active_power"] * 1000 / 60
         - power_data[["Sub_metering_1", "Sub_metering_2", "Sub_metering_3"]].sum(axis=1)
@@ -54,6 +62,9 @@ def build_daily_power(input_path: Path, output_path: Path) -> pd.DataFrame:
         )
         .sort_values("date")
     )
+    daily_power = daily_power[daily_power["minute_count"] == MINUTES_PER_DAY].copy()
+    daily_power[POWER_TO_ENERGY_COLUMNS] = daily_power[POWER_TO_ENERGY_COLUMNS] / 60
+    daily_power[WH_TO_KWH_COLUMNS] = daily_power[WH_TO_KWH_COLUMNS] / 1000
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     daily_power.to_csv(output_path, index=False)
@@ -89,4 +100,3 @@ def _interpolate_missing_power_values(power_data: pd.DataFrame) -> pd.DataFrame:
         limit_direction="both",
     )
     return interpolated_data
-

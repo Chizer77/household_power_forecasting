@@ -7,7 +7,7 @@ if str(PROJECT_DIR) not in sys.path:
     sys.path.insert(0, str(PROJECT_DIR))
 
 from scripts.paths import DAILY_POWER_PATH, RAW_POWER_PATH
-from preprocessing.power_daily import build_daily_power
+from preprocess.power_daily import build_daily_power
 
 
 def parse_args() -> argparse.Namespace:

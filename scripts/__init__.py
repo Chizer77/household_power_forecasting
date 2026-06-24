@@ -1,2 +1,1 @@
-"""Command-line preprocessing entry points."""
-
+"""Command-line preprocess entry points."""

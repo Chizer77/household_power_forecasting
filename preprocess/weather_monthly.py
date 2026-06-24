@@ -93,7 +93,6 @@ def _build_all_station_monthly_average(
         group_keys=False,
     )[INTERPOLATED_WEATHER_COLUMNS].apply(_interpolate_station_weather)
 
-    # 降水类字段补齐后按所有站点平均；雾天缺失过多，只对已有值站点平均。
     monthly_average = (
         station_month_weather.groupby("month", as_index=False)
         .agg(

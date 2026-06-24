@@ -1,6 +1,7 @@
-# 原始数据和生成的中间数据体积较大，不纳入版本管理。
+# 原始数据、图像、窗口数据和训练输出体积较大，不纳入版本管理。
 data/
 figures/
+outputs/
 
 # Python cache
 __pycache__/
