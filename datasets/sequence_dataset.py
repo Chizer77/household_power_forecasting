@@ -6,16 +6,35 @@ import pandas as pd
 from datasets.scalers import SequenceScalers
 
 
+FUTURE_FEATURE_COLUMNS = [
+    "is_weekend",
+    "sin_day_of_year",
+    "cos_day_of_year",
+    "sin_month",
+    "cos_month",
+]
+
+
 class PowerSequenceDataset:
-    def __init__(self, features: np.ndarray, targets: np.ndarray) -> None:
+    def __init__(
+        self,
+        features: np.ndarray,
+        targets: np.ndarray,
+        future_features: np.ndarray,
+        wavelet_features: np.ndarray | None = None,
+    ) -> None:
         self.features = features.astype(np.float32)
         self.targets = targets.astype(np.float32)
+        self.future_features = future_features.astype(np.float32)
+        self.wavelet_features = None if wavelet_features is None else wavelet_features.astype(np.float32)
 
     def __len__(self) -> int:
         return len(self.features)
 
-    def __getitem__(self, index: int) -> tuple[np.ndarray, np.ndarray]:
-        return self.features[index], self.targets[index]
+    def __getitem__(self, index: int):
+        if self.wavelet_features is not None:
+            return self.features[index], self.targets[index], self.future_features[index], self.wavelet_features[index]
+        return self.features[index], self.targets[index], self.future_features[index]
 
 
 def prepare_sequence_data(config: dict, project_dir: Path) -> dict:
@@ -25,9 +44,10 @@ def prepare_sequence_data(config: dict, project_dir: Path) -> dict:
 
     feature_columns = config["feature_columns"]
     target_column = config["target_column"]
-    _validate_columns(frame, [*feature_columns, target_column])
+    _validate_columns(frame, [*feature_columns, target_column, *FUTURE_FEATURE_COLUMNS])
 
     features = frame[feature_columns].to_numpy(dtype=np.float64)
+    future_features = frame[FUTURE_FEATURE_COLUMNS].to_numpy(dtype=np.float64)
     target = frame[target_column].to_numpy(dtype=np.float64)
 
     input_len = config["input_len"]
@@ -36,49 +56,68 @@ def prepare_sequence_data(config: dict, project_dir: Path) -> dict:
     train_end, val_end = _split_series_indices(len(frame), config["train_ratio"], config["val_ratio"])
 
     scalers = SequenceScalers()
-    scalers.fit(features[:train_end], target[:train_end])
+    scalers.fit(features[:train_end])
     scaled_features = scalers.transform_features(features)
-    scaled_target = scalers.transform_target(target)
 
-    train_x, train_y = _build_windows(
+    use_wavelet = config["model"] == "improved"
+    train_x, train_residual_y, train_future, train_wavelet = _build_windows(
         scaled_features,
-        scaled_target,
+        future_features,
+        target,
         target_start=input_len,
         target_end=train_end,
         input_len=input_len,
         output_len=output_len,
         stride=stride,
+        use_wavelet=use_wavelet,
     )
-    val_x, val_y = _build_windows(
+    scalers.fit_residuals(train_residual_y)
+
+    val_x, val_residual_y, val_future, val_wavelet = _build_windows(
         scaled_features,
-        scaled_target,
+        future_features,
+        target,
         target_start=train_end,
         target_end=val_end,
         input_len=input_len,
         output_len=output_len,
         stride=stride,
+        use_wavelet=use_wavelet,
     )
-    test_x, test_y = _build_windows(
+    test_x, test_residual_y, test_future, test_wavelet = _build_windows(
         scaled_features,
-        scaled_target,
+        future_features,
+        target,
         target_start=val_end,
         target_end=len(frame),
         input_len=input_len,
         output_len=output_len,
         stride=stride,
+        use_wavelet=use_wavelet,
     )
+    train_y = scalers.transform_residuals(train_residual_y)
+    val_y = scalers.transform_residuals(val_residual_y)
+    test_y = scalers.transform_residuals(test_residual_y)
+    if use_wavelet:
+        scalers.fit_wavelets(train_wavelet)
+        train_wavelet = scalers.transform_wavelets(train_wavelet)
+        val_wavelet = scalers.transform_wavelets(val_wavelet)
+        test_wavelet = scalers.transform_wavelets(test_wavelet)
 
     window_dir.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(window_dir / "train.npz", x=train_x, y=train_y)
-    np.savez_compressed(window_dir / "val.npz", x=val_x, y=val_y)
-    np.savez_compressed(window_dir / "test.npz", x=test_x, y=test_y)
+    _save_windows(window_dir / "train.npz", train_x, train_y, train_future, train_wavelet)
+    _save_windows(window_dir / "val.npz", val_x, val_y, val_future, val_wavelet)
+    _save_windows(window_dir / "test.npz", test_x, test_y, test_future, test_wavelet)
     scalers.save(window_dir)
 
     return {
-        "train": PowerSequenceDataset(train_x, train_y),
-        "val": PowerSequenceDataset(val_x, val_y),
-        "test": PowerSequenceDataset(test_x, test_y),
+        "train": PowerSequenceDataset(train_x, train_y, train_future, train_wavelet),
+        "val": PowerSequenceDataset(val_x, val_y, val_future, val_wavelet),
+        "test": PowerSequenceDataset(test_x, test_y, test_future, test_wavelet),
         "feature_dim": train_x.shape[-1],
+        "wavelet_dim": 0 if train_wavelet is None else train_wavelet.shape[-1],
+        "future_feature_dim": train_future.shape[-1],
+        "target_feature_index": feature_columns.index(target_column),
         "scalers": scalers,
         "window_dir": window_dir,
     }
@@ -91,10 +130,13 @@ def load_sequence_data(config: dict, project_dir: Path) -> dict:
     test_data = np.load(window_dir / "test.npz")
     scalers = SequenceScalers.load(window_dir)
     return {
-        "train": PowerSequenceDataset(train_data["x"], train_data["y"]),
-        "val": PowerSequenceDataset(val_data["x"], val_data["y"]),
-        "test": PowerSequenceDataset(test_data["x"], test_data["y"]),
+        "train": PowerSequenceDataset(train_data["x"], train_data["y"], train_data["future"], _load_optional(train_data, "wavelet")),
+        "val": PowerSequenceDataset(val_data["x"], val_data["y"], val_data["future"], _load_optional(val_data, "wavelet")),
+        "test": PowerSequenceDataset(test_data["x"], test_data["y"], test_data["future"], _load_optional(test_data, "wavelet")),
         "feature_dim": train_data["x"].shape[-1],
+        "wavelet_dim": 0 if "wavelet" not in train_data.files else train_data["wavelet"].shape[-1],
+        "future_feature_dim": train_data["future"].shape[-1],
+        "target_feature_index": config["feature_columns"].index(config["target_column"]),
         "scalers": scalers,
         "window_dir": window_dir,
     }
@@ -110,15 +152,19 @@ def _split_series_indices(row_count: int, train_ratio: float, val_ratio: float) 
 
 def _build_windows(
     features: np.ndarray,
+    future_features: np.ndarray,
     target: np.ndarray,
     target_start: int,
     target_end: int,
     input_len: int,
     output_len: int,
     stride: int,
-) -> tuple[np.ndarray, np.ndarray]:
+    use_wavelet: bool,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
     x_windows: list[np.ndarray] = []
     y_windows: list[np.ndarray] = []
+    future_feature_windows: list[np.ndarray] = []
+    wavelet_windows: list[np.ndarray] = []
     max_output_start = target_end - output_len
 
     if target_start > max_output_start:
@@ -129,10 +175,55 @@ def _build_windows(
         if input_start < 0:
             continue
         output_end = output_start + output_len
+        previous_target_value = target[output_start - 1]
+        future_target = target[output_start:output_end]
         x_windows.append(features[input_start:output_start])
-        y_windows.append(target[output_start:output_end])
+        y_windows.append(future_target - previous_target_value)
+        future_feature_windows.append(future_features[output_start:output_end])
+        if use_wavelet:
+            wavelet_windows.append(_build_haar_modes(target[input_start:output_start]))
 
-    return np.stack(x_windows), np.stack(y_windows)
+    wavelet_array = np.stack(wavelet_windows) if use_wavelet else None
+    return np.stack(x_windows), np.stack(y_windows), np.stack(future_feature_windows), wavelet_array
+
+
+def _build_haar_modes(values: np.ndarray) -> np.ndarray:
+    approximation = values.astype(np.float64)
+    detail_modes = []
+    for level in range(3):
+        smooth = _moving_average(approximation, window_size=2 ** (level + 1))
+        detail_modes.append(approximation - smooth)
+        approximation = smooth
+    # 小波分支只使用输入窗口内部信息，避免预处理阶段看到未来标签。
+    modes = [approximation, *detail_modes]
+    return np.stack(modes, axis=-1)
+
+
+def _moving_average(values: np.ndarray, window_size: int) -> np.ndarray:
+    pad_left = window_size // 2
+    pad_right = window_size - 1 - pad_left
+    padded = np.pad(values, (pad_left, pad_right), mode="edge")
+    kernel = np.ones(window_size, dtype=np.float64) / window_size
+    return np.convolve(padded, kernel, mode="valid")
+
+
+def _save_windows(
+    path: Path,
+    features: np.ndarray,
+    targets: np.ndarray,
+    future_features: np.ndarray,
+    wavelet_features: np.ndarray | None,
+) -> None:
+    if wavelet_features is None:
+        np.savez_compressed(path, x=features, y=targets, future=future_features)
+        return
+    np.savez_compressed(path, x=features, y=targets, future=future_features, wavelet=wavelet_features)
+
+
+def _load_optional(data: np.lib.npyio.NpzFile, key: str) -> np.ndarray | None:
+    if key not in data.files:
+        return None
+    return data[key]
 
 
 def _validate_columns(frame: pd.DataFrame, columns: list[str]) -> None:

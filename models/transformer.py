@@ -22,16 +22,24 @@ class TransformerForecaster(nn.Module):
     def __init__(
         self,
         feature_dim: int,
+        future_feature_dim: int,
         output_len: int,
         d_model: int,
         nhead: int,
         num_layers: int,
         dim_feedforward: int,
         dropout: float,
+        use_position_encoding: bool = True,
     ) -> None:
         super().__init__()
+        self.output_len = output_len
+        self.use_position_encoding = use_position_encoding
         self.input_projection = nn.Linear(feature_dim, d_model)
-        self.position = PositionalEncoding(d_model)
+        self.future_projection = nn.Linear(future_feature_dim, d_model)
+        self.history_position = PositionalEncoding(d_model)
+        self.future_position = PositionalEncoding(d_model, max_len=output_len)
+        self.future_queries = nn.Parameter(torch.zeros(1, output_len, d_model))
+
         encoder_layer = nn.TransformerEncoderLayer(
             d_model=d_model,
             nhead=nhead,
@@ -40,10 +48,40 @@ class TransformerForecaster(nn.Module):
             batch_first=True,
         )
         self.encoder = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
-        self.head = nn.Linear(d_model, output_len)
+        self.cross_attention = nn.MultiheadAttention(
+            embed_dim=d_model,
+            num_heads=nhead,
+            dropout=dropout,
+            batch_first=True,
+        )
+        self.decoder_norm = nn.LayerNorm(d_model)
+        self.head = nn.Sequential(
+            nn.Linear(d_model, d_model),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(d_model, 1),
+        )
 
-    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
-        encoded_inputs = self.position(self.input_projection(inputs))
-        encoded_outputs = self.encoder(encoded_inputs)
-        return self.head(encoded_outputs[:, -1])
-
+    def forward(
+        self,
+        inputs: torch.Tensor,
+        future_features: torch.Tensor,
+        wavelet_features: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        history_states = self.input_projection(inputs)
+        if self.use_position_encoding:
+            # 同一开关控制历史与未来位置编码，保证 short/long 架构一致。
+            history_states = self.history_position(history_states)
+        memory = self.encoder(history_states)
+        future_queries = self.future_projection(future_features)
+        future_queries = future_queries + self.future_queries.expand(inputs.size(0), -1, -1)
+        if self.use_position_encoding:
+            future_queries = self.future_position(future_queries)
+        decoded_steps, _ = self.cross_attention(
+            query=future_queries,
+            key=memory,
+            value=memory,
+            need_weights=False,
+        )
+        decoded_steps = self.decoder_norm(decoded_steps + future_queries)
+        return self.head(decoded_steps).squeeze(-1)

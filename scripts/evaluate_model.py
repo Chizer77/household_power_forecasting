@@ -10,7 +10,7 @@ if str(PROJECT_DIR) not in sys.path:
     sys.path.insert(0, str(PROJECT_DIR))
 
 from evaluation.metrics import mae, mse, rmse
-from evaluation.plots import plot_prediction_curve
+from evaluation.plots import plot_all_test_predictions
 
 
 def parse_args() -> argparse.Namespace:
@@ -28,7 +28,7 @@ def main() -> None:
     metrics = {"mse": mse(prediction, target), "rmse": rmse(prediction, target), "mae": mae(prediction, target)}
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
-    plot_prediction_curve(prediction[0], target[0], args.output.with_suffix(".png"))
+    plot_all_test_predictions(prediction, target, args.output.with_suffix(".png"))
     print(json.dumps(metrics, indent=2))
 
 

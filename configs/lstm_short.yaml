@@ -1,4 +1,4 @@
-﻿{
+{
   "model": "lstm",
   "task_name": "short",
   "input_len": 90,
@@ -6,7 +6,7 @@
   "stride": 1,
   "seeds": [42, 2024, 3407, 777, 1009],
   "deterministic": true,
-  "runs": 5,
+  "runs": 1,
   "logging": {
     "console": true,
     "tensorboard": true,
@@ -38,17 +38,19 @@
   ],
   "train_ratio": 0.7,
   "val_ratio": 0.1,
-  "batch_size": 32,
-  "epochs": 100,
+  "batch_size": 16,
+  "epochs": 240,
   "early_stopping": {
-    "enabled": false,
-    "patience": 100,
-    "min_delta": 0.0,
-    "monitor": "val_loss"
+    "enabled": true,
+    "patience": 70,
+    "min_epochs": 80,
+    "min_delta": 0.0005,
+    "monitor": "val_mse"
   },
-  "learning_rate": 0.0003,
-  "hidden_size": 128,
+  "learning_rate": 0.00015,
+  "hidden_size": 256,
   "num_layers": 2,
-  "dropout": 0.1
+  "dropout": 0.1,
+  "loss": "mse",
+  "head_type": "decoder"
 }
-

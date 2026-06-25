@@ -1,4 +1,4 @@
-﻿{
+{
   "model": "transformer",
   "task_name": "long",
   "input_len": 90,
@@ -6,7 +6,7 @@
   "stride": 1,
   "seeds": [42, 2024, 3407, 777, 1009],
   "deterministic": true,
-  "runs": 5,
+  "runs": 1,
   "logging": {
     "console": true,
     "tensorboard": true,
@@ -36,21 +36,23 @@
     "sin_month",
     "cos_month"
   ],
-  "train_ratio": 0.48,
+  "train_ratio": 0.47,
   "val_ratio": 0.26,
-  "batch_size": 32,
-  "epochs": 100,
+  "batch_size": 16,
+  "epochs": 240,
   "early_stopping": {
-    "enabled": false,
-    "patience": 100,
-    "min_delta": 0.0,
-    "monitor": "val_loss"
+    "enabled": true,
+    "patience": 70,
+    "min_epochs": 80,
+    "min_delta": 0.0005,
+    "monitor": "val_mse"
   },
-  "learning_rate": 0.0003,
-  "d_model": 32,
+  "learning_rate": 0.00015,
+  "d_model": 128,
   "nhead": 4,
   "num_layers": 2,
   "dim_feedforward": 256,
-  "dropout": 0.1
+  "dropout": 0.1,
+  "loss": "mse",
+  "use_position_encoding": true
 }
-

@@ -20,8 +20,9 @@ if str(PROJECT_DIR) not in sys.path:
 
 from datasets.sequence_dataset import load_sequence_data, prepare_sequence_data
 from evaluation.metrics import mae, mse, rmse, summarize_metrics
-from evaluation.plots import plot_all_test_predictions, plot_prediction_curve
+from evaluation.plots import plot_all_test_predictions
 from models.lstm import LSTMForecaster
+from models.improved import WaveletAugmentedTransformer, WaveletDualMemoryForecaster
 from models.transformer import TransformerForecaster
 from utils.config import load_config
 
@@ -29,7 +30,7 @@ from utils.config import load_config
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Train a forecasting model from config.")
     parser.add_argument("--config", type=Path, required=True, help="Config file path.")
-    parser.add_argument("--model", choices=["lstm", "transformer"], required=True, help="Model type.")
+    parser.add_argument("--model", choices=["lstm", "transformer", "improved"], required=True, help="Model type.")
     parser.add_argument("--rebuild-windows", action="store_true", help="Rebuild windows before training.")
     return parser.parse_args()
 
@@ -79,13 +80,14 @@ def _train_one_run(
     train_loader = DataLoader(data_bundle["train"], batch_size=config["batch_size"], shuffle=False)
     val_loader = DataLoader(data_bundle["val"], batch_size=config["batch_size"], shuffle=False)
     test_loader = DataLoader(data_bundle["test"], batch_size=config["batch_size"], shuffle=False)
-    model = _build_model(config, model_type, data_bundle["feature_dim"]).to(device)
-    criterion = nn.MSELoss()
+    model = _build_model(config, model_type, data_bundle).to(device)
+    criterion = _create_loss(config)
     optimizer = torch.optim.Adam(model.parameters(), lr=config["learning_rate"])
     logger = _create_tensorboard_logger(config, run_dir)
     early_stopping = _create_early_stopping(config)
     best_epoch = 0
     best_val_loss = float("inf")
+    best_monitor_score = float("inf")
     best_checkpoint = None
     last_epoch = 0
     last_val_loss = float("inf")
@@ -94,6 +96,7 @@ def _train_one_run(
     for epoch in range(1, config["epochs"] + 1):
         train_loss = _train_one_epoch(model, train_loader, criterion, optimizer, device)
         val_loss = _evaluate_loss(model, val_loader, criterion, device)
+        monitor_score = _evaluate_monitor_score(model, val_loader, criterion, data_bundle, device, config)
         _log_epoch(config, logger, epoch, train_loss, val_loss)
         last_epoch = epoch
         last_val_loss = val_loss
@@ -104,12 +107,15 @@ def _train_one_run(
             "epoch": epoch,
             "seed": run_seed,
             "val_loss": val_loss,
+            "monitor": early_stopping["monitor"],
+            "monitor_score": monitor_score,
             "selection": "last",
         }
 
-        if val_loss < best_val_loss:
+        if monitor_score < best_monitor_score:
             best_epoch = epoch
             best_val_loss = val_loss
+            best_monitor_score = monitor_score
             best_checkpoint = {
                 "model_state": copy.deepcopy(model.state_dict()),
                 "config": config,
@@ -117,10 +123,12 @@ def _train_one_run(
                 "epoch": epoch,
                 "seed": run_seed,
                 "val_loss": val_loss,
+                "monitor": early_stopping["monitor"],
+                "monitor_score": monitor_score,
                 "selection": "best_val",
             }
 
-        if _should_stop_early(early_stopping, val_loss):
+        if _should_stop_early(early_stopping, monitor_score, epoch):
             _log_early_stop(config, epoch, best_epoch, best_val_loss)
             break
 
@@ -135,11 +143,14 @@ def _train_one_run(
     model.load_state_dict(selected_checkpoint["model_state"])
     torch.save(selected_checkpoint, run_dir / "checkpoint.pt")
 
-    prediction, target = _predict(model, test_loader, device)
-    prediction = data_bundle["scalers"].inverse_target(prediction)
-    target = data_bundle["scalers"].inverse_target(target)
+    prediction, target = _predict(
+        model,
+        test_loader,
+        data_bundle["scalers"],
+        data_bundle["target_feature_index"],
+        device,
+    )
     np.savez_compressed(run_dir / "predictions.npz", prediction=prediction, target=target)
-    plot_prediction_curve(prediction[0], target[0], run_dir / "prediction_curve_first_window.png")
     plot_all_test_predictions(prediction, target, run_dir / "prediction_curve_all_test.png")
 
     metrics = {
@@ -151,6 +162,8 @@ def _train_one_run(
         "best_val_loss": best_val_loss,
         "selected_epoch": selected_epoch,
         "selected_val_loss": selected_val_loss,
+        "monitor": early_stopping["monitor"],
+        "best_monitor_score": best_monitor_score,
         "selection": selected_strategy,
     }
     if logger is not None:
@@ -171,11 +184,14 @@ def _train_one_epoch(
     model.train()
     loss_sum = 0.0
     sample_count = 0
-    for features, targets in loader:
+    for batch in loader:
+        features, targets, future_features, wavelet_features = _unpack_batch(batch)
         features = features.to(device)
         targets = targets.to(device)
+        future_features = future_features.to(device)
+        wavelet_features = wavelet_features.to(device) if wavelet_features is not None else None
         optimizer.zero_grad()
-        loss = criterion(model(features), targets)
+        loss = criterion(model(features, future_features, wavelet_features), targets)
         loss.backward()
         optimizer.step()
         batch_size = features.size(0)
@@ -191,34 +207,91 @@ def _sample_run_seeds(config: dict) -> list[int]:
     return random.Random(42).sample(seeds, config["runs"])
 
 
-def _build_model(config: dict, model_type: str, feature_dim: int):
+def _build_model(config: dict, model_type: str, data_bundle: dict):
     if model_type == "lstm":
         return LSTMForecaster(
-            feature_dim=feature_dim,
+            feature_dim=data_bundle["feature_dim"],
+            future_feature_dim=data_bundle["future_feature_dim"],
             output_len=config["output_len"],
             hidden_size=config["hidden_size"],
             num_layers=config["num_layers"],
             dropout=config["dropout"],
+            head_type=config.get("head_type", "direct"),
+        )
+    if model_type == "improved":
+        if config.get("improved_arch", "dual_memory") == "wavelet_augmented_transformer":
+            return WaveletAugmentedTransformer(
+                feature_dim=data_bundle["feature_dim"],
+                wavelet_dim=data_bundle["wavelet_dim"],
+                future_feature_dim=data_bundle["future_feature_dim"],
+                input_len=config["input_len"],
+                output_len=config["output_len"],
+                target_feature_index=data_bundle["target_feature_index"],
+                d_model=config["d_model"],
+                nhead=config["nhead"],
+                num_layers=config["num_layers"],
+                dim_feedforward=config["dim_feedforward"],
+                dropout=config["dropout"],
+                linear_skip=config.get("linear_skip", True),
+            )
+        return WaveletDualMemoryForecaster(
+            feature_columns=config["feature_columns"],
+            power_columns=config["power_columns"],
+            weather_columns=config["weather_columns"],
+            history_calendar_columns=config["history_calendar_columns"],
+            wavelet_dim=data_bundle["wavelet_dim"],
+            future_feature_dim=data_bundle["future_feature_dim"],
+            output_len=config["output_len"],
+            d_model=config["d_model"],
+            nhead=config["nhead"],
+            lstm_layers=config["lstm_layers"],
+            spectral_layers=config["spectral_layers"],
+            decoder_layers=config["decoder_layers"],
+            dim_feedforward=config["dim_feedforward"],
+            dropout=config["dropout"],
         )
     return TransformerForecaster(
-        feature_dim=feature_dim,
+        feature_dim=data_bundle["feature_dim"],
+        future_feature_dim=data_bundle["future_feature_dim"],
         output_len=config["output_len"],
         d_model=config["d_model"],
         nhead=config["nhead"],
         num_layers=config["num_layers"],
         dim_feedforward=config["dim_feedforward"],
         dropout=config["dropout"],
+        use_position_encoding=config.get("use_position_encoding", True),
     )
 
 
-def _predict(model, loader: DataLoader, device: torch.device) -> tuple[np.ndarray, np.ndarray]:
+def _predict(
+    model,
+    loader: DataLoader,
+    scalers,
+    target_feature_index: int,
+    device: torch.device,
+) -> tuple[np.ndarray, np.ndarray]:
     model.eval()
     predictions = []
     targets = []
     with torch.no_grad():
-        for features, batch_targets in loader:
-            predictions.append(model(features.to(device)).cpu().numpy())
-            targets.append(batch_targets.numpy())
+        for batch in loader:
+            features, scaled_residual_targets, future_features, wavelet_features = _unpack_batch(batch)
+            features_device = features.to(device)
+            future_features_device = future_features.to(device)
+            wavelet_features_device = wavelet_features.to(device) if wavelet_features is not None else None
+            scaled_residual_prediction = model(
+                features_device,
+                future_features_device,
+                wavelet_features_device,
+            ).cpu().numpy()
+            residual_prediction = scalers.inverse_residuals(scaled_residual_prediction)
+            residual_target = scalers.inverse_residuals(scaled_residual_targets.numpy())
+            previous_target_values = scalers.inverse_feature_column(
+                features[:, -1, target_feature_index].numpy(),
+                target_feature_index,
+            )
+            predictions.append(residual_prediction + previous_target_values[:, None])
+            targets.append(residual_target + previous_target_values[:, None])
     return np.concatenate(predictions, axis=0), np.concatenate(targets, axis=0)
 
 
@@ -227,13 +300,63 @@ def _evaluate_loss(model, loader: DataLoader, criterion: nn.Module, device: torc
     loss_sum = 0.0
     sample_count = 0
     with torch.no_grad():
-        for features, targets in loader:
+        for batch in loader:
+            features, targets, future_features, wavelet_features = _unpack_batch(batch)
             features = features.to(device)
             targets = targets.to(device)
+            future_features = future_features.to(device)
+            wavelet_features = wavelet_features.to(device) if wavelet_features is not None else None
             batch_size = features.size(0)
-            loss_sum += float(criterion(model(features), targets).item()) * batch_size
+            loss_sum += float(criterion(model(features, future_features, wavelet_features), targets).item()) * batch_size
             sample_count += batch_size
     return loss_sum / sample_count
+
+
+def _evaluate_monitor_score(
+    model,
+    loader: DataLoader,
+    criterion: nn.Module,
+    data_bundle: dict,
+    device: torch.device,
+    config: dict,
+) -> float:
+    monitor = config.get("early_stopping", {}).get("monitor", "val_mae")
+    if monitor == "val_loss":
+        return _evaluate_loss(model, loader, criterion, device)
+
+    prediction, target = _predict(
+        model,
+        loader,
+        data_bundle["scalers"],
+        data_bundle["target_feature_index"],
+        device,
+    )
+    if monitor == "val_mae":
+        return mae(prediction, target)
+    if monitor == "val_mse":
+        return mse(prediction, target)
+    raise ValueError(f"Unsupported early stopping monitor: {monitor}")
+
+
+def _unpack_batch(batch) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    if len(batch) == 3:
+        features, targets, future_features = batch
+        return features, targets, future_features, None
+    if len(batch) == 4:
+        features, targets, future_features, wavelet_features = batch
+        return features, targets, future_features, wavelet_features
+    raise ValueError(f"Unexpected batch size: {len(batch)}")
+
+
+def _create_loss(config: dict) -> nn.Module:
+    loss_name = config.get("loss", "mse").lower()
+    if loss_name == "mse":
+        return nn.MSELoss()
+    if loss_name == "smooth_l1":
+        return nn.SmoothL1Loss(beta=float(config.get("smooth_l1_beta", 0.5)))
+    if loss_name == "mae":
+        return nn.L1Loss()
+    raise ValueError(f"Unsupported loss: {loss_name}")
 
 
 def _create_tensorboard_logger(config: dict, run_dir: Path):
@@ -283,27 +406,28 @@ def _create_early_stopping(config: dict) -> dict:
     return {
         "enabled": early_stopping.get("enabled", False),
         "patience": early_stopping.get("patience", 10),
+        "min_epochs": early_stopping.get("min_epochs", 0),
         "min_delta": early_stopping.get("min_delta", 0.0),
-        "monitor": early_stopping.get("monitor", "val_loss"),
+        "monitor": early_stopping.get("monitor", "val_mae"),
         "best": float("inf"),
         "wait": 0,
     }
 
 
-def _should_stop_early(state: dict, val_loss: float) -> bool:
+def _should_stop_early(state: dict, monitor_score: float, epoch: int) -> bool:
     if not state["enabled"]:
         return False
 
-    if state["monitor"] != "val_loss":
-        raise ValueError("Only val_loss early stopping is currently supported.")
+    if state["monitor"] not in {"val_loss", "val_mae", "val_mse"}:
+        raise ValueError(f"Unsupported early stopping monitor: {state['monitor']}")
 
-    if val_loss < state["best"] - state["min_delta"]:
-        state["best"] = val_loss
+    if monitor_score < state["best"] - state["min_delta"]:
+        state["best"] = monitor_score
         state["wait"] = 0
         return False
 
     state["wait"] += 1
-    return state["wait"] >= state["patience"]
+    return epoch >= state["min_epochs"] and state["wait"] >= state["patience"]
 
 
 def _log_early_stop(config: dict, epoch: int, best_epoch: int, best_val_loss: float) -> None:

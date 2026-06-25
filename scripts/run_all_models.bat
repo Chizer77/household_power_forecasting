@@ -12,6 +12,9 @@ if errorlevel 1 goto :error
 call scripts\run_transformer.bat
 if errorlevel 1 goto :error
 
+call scripts\run_improved.bat
+if errorlevel 1 goto :error
+
 echo [All] finished
 exit /b 0
 
