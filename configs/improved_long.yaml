@@ -4,9 +4,9 @@
   "input_len": 90,
   "output_len": 365,
   "stride": 1,
-  "seeds": [42, 2024, 3407, 777, 1009],
+  "seeds": [7, 23, 42, 123, 256],
   "deterministic": true,
-  "runs": 1,
+  "runs": 5,
   "logging": {
     "console": true,
     "tensorboard": true,
@@ -72,12 +72,12 @@
     "monitor": "val_mse"
   },
   "loss": "mse",
-  "learning_rate": 0.00015,
-  "d_model": 128,
+  "learning_rate": 0.0002,
+  "moving_average_kernel": 25,
+  "d_model": 96,
   "nhead": 4,
-  "lstm_layers": 1,
-  "spectral_layers": 1,
-  "decoder_layers": 2,
-  "dim_feedforward": 256,
-  "dropout": 0.05
+  "dim_feedforward": 192,
+  "dropout": 0.08,
+  "attention_correction_weight": 0.35,
+  "seasonal_skip_weight": 0.45
 }

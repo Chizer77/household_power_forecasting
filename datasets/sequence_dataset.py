@@ -14,6 +14,8 @@ FUTURE_FEATURE_COLUMNS = [
     "cos_month",
 ]
 
+DAY_OF_YEAR_INDEX_SIZE = 367
+
 
 class PowerSequenceDataset:
     def __init__(
@@ -22,18 +24,28 @@ class PowerSequenceDataset:
         targets: np.ndarray,
         future_features: np.ndarray,
         wavelet_features: np.ndarray | None = None,
+        seasonal_features: np.ndarray | None = None,
     ) -> None:
         self.features = features.astype(np.float32)
         self.targets = targets.astype(np.float32)
         self.future_features = future_features.astype(np.float32)
         self.wavelet_features = None if wavelet_features is None else wavelet_features.astype(np.float32)
+        self.seasonal_features = None if seasonal_features is None else seasonal_features.astype(np.float32)
+        if self.wavelet_features is not None and self.seasonal_features is None:
+            raise ValueError("Improved windows must include seasonal features. Rebuild windows with --rebuild-windows.")
 
     def __len__(self) -> int:
         return len(self.features)
 
     def __getitem__(self, index: int):
-        if self.wavelet_features is not None:
-            return self.features[index], self.targets[index], self.future_features[index], self.wavelet_features[index]
+        if self.wavelet_features is not None and self.seasonal_features is not None:
+            return (
+                self.features[index],
+                self.targets[index],
+                self.future_features[index],
+                self.wavelet_features[index],
+                self.seasonal_features[index],
+            )
         return self.features[index], self.targets[index], self.future_features[index]
 
 
@@ -48,6 +60,7 @@ def prepare_sequence_data(config: dict, project_dir: Path) -> dict:
 
     features = frame[feature_columns].to_numpy(dtype=np.float64)
     future_features = frame[FUTURE_FEATURE_COLUMNS].to_numpy(dtype=np.float64)
+    day_of_year_values = frame["date"].dt.dayofyear.to_numpy(dtype=np.int64)
     target = frame[target_column].to_numpy(dtype=np.float64)
 
     input_len = config["input_len"]
@@ -60,9 +73,10 @@ def prepare_sequence_data(config: dict, project_dir: Path) -> dict:
     scaled_features = scalers.transform_features(features)
 
     use_wavelet = config["model"] == "improved"
-    train_x, train_residual_y, train_future, train_wavelet = _build_windows(
+    train_x, train_residual_y, train_future, train_wavelet, train_day_of_year = _build_windows(
         scaled_features,
         future_features,
+        day_of_year_values,
         target,
         target_start=input_len,
         target_end=train_end,
@@ -73,9 +87,13 @@ def prepare_sequence_data(config: dict, project_dir: Path) -> dict:
     )
     scalers.fit_residuals(train_residual_y)
 
-    val_x, val_residual_y, val_future, val_wavelet = _build_windows(
+    seasonal_prior = _fit_day_of_year_prior(train_day_of_year, train_residual_y)
+    train_seasonal = _lookup_day_of_year_prior(train_day_of_year, seasonal_prior)
+
+    val_x, val_residual_y, val_future, val_wavelet, val_day_of_year = _build_windows(
         scaled_features,
         future_features,
+        day_of_year_values,
         target,
         target_start=train_end,
         target_end=val_end,
@@ -84,9 +102,10 @@ def prepare_sequence_data(config: dict, project_dir: Path) -> dict:
         stride=stride,
         use_wavelet=use_wavelet,
     )
-    test_x, test_residual_y, test_future, test_wavelet = _build_windows(
+    test_x, test_residual_y, test_future, test_wavelet, test_day_of_year = _build_windows(
         scaled_features,
         future_features,
+        day_of_year_values,
         target,
         target_start=val_end,
         target_end=len(frame),
@@ -98,6 +117,11 @@ def prepare_sequence_data(config: dict, project_dir: Path) -> dict:
     train_y = scalers.transform_residuals(train_residual_y)
     val_y = scalers.transform_residuals(val_residual_y)
     test_y = scalers.transform_residuals(test_residual_y)
+    val_seasonal = _lookup_day_of_year_prior(val_day_of_year, seasonal_prior)
+    test_seasonal = _lookup_day_of_year_prior(test_day_of_year, seasonal_prior)
+    train_seasonal = scalers.transform_residuals(train_seasonal)
+    val_seasonal = scalers.transform_residuals(val_seasonal)
+    test_seasonal = scalers.transform_residuals(test_seasonal)
     if use_wavelet:
         scalers.fit_wavelets(train_wavelet)
         train_wavelet = scalers.transform_wavelets(train_wavelet)
@@ -105,15 +129,15 @@ def prepare_sequence_data(config: dict, project_dir: Path) -> dict:
         test_wavelet = scalers.transform_wavelets(test_wavelet)
 
     window_dir.mkdir(parents=True, exist_ok=True)
-    _save_windows(window_dir / "train.npz", train_x, train_y, train_future, train_wavelet)
-    _save_windows(window_dir / "val.npz", val_x, val_y, val_future, val_wavelet)
-    _save_windows(window_dir / "test.npz", test_x, test_y, test_future, test_wavelet)
+    _save_windows(window_dir / "train.npz", train_x, train_y, train_future, train_wavelet, train_seasonal)
+    _save_windows(window_dir / "val.npz", val_x, val_y, val_future, val_wavelet, val_seasonal)
+    _save_windows(window_dir / "test.npz", test_x, test_y, test_future, test_wavelet, test_seasonal)
     scalers.save(window_dir)
 
     return {
-        "train": PowerSequenceDataset(train_x, train_y, train_future, train_wavelet),
-        "val": PowerSequenceDataset(val_x, val_y, val_future, val_wavelet),
-        "test": PowerSequenceDataset(test_x, test_y, test_future, test_wavelet),
+        "train": PowerSequenceDataset(train_x, train_y, train_future, train_wavelet, train_seasonal),
+        "val": PowerSequenceDataset(val_x, val_y, val_future, val_wavelet, val_seasonal),
+        "test": PowerSequenceDataset(test_x, test_y, test_future, test_wavelet, test_seasonal),
         "feature_dim": train_x.shape[-1],
         "wavelet_dim": 0 if train_wavelet is None else train_wavelet.shape[-1],
         "future_feature_dim": train_future.shape[-1],
@@ -130,9 +154,9 @@ def load_sequence_data(config: dict, project_dir: Path) -> dict:
     test_data = np.load(window_dir / "test.npz")
     scalers = SequenceScalers.load(window_dir)
     return {
-        "train": PowerSequenceDataset(train_data["x"], train_data["y"], train_data["future"], _load_optional(train_data, "wavelet")),
-        "val": PowerSequenceDataset(val_data["x"], val_data["y"], val_data["future"], _load_optional(val_data, "wavelet")),
-        "test": PowerSequenceDataset(test_data["x"], test_data["y"], test_data["future"], _load_optional(test_data, "wavelet")),
+        "train": PowerSequenceDataset(train_data["x"], train_data["y"], train_data["future"], _load_optional(train_data, "wavelet"), _load_optional(train_data, "seasonal")),
+        "val": PowerSequenceDataset(val_data["x"], val_data["y"], val_data["future"], _load_optional(val_data, "wavelet"), _load_optional(val_data, "seasonal")),
+        "test": PowerSequenceDataset(test_data["x"], test_data["y"], test_data["future"], _load_optional(test_data, "wavelet"), _load_optional(test_data, "seasonal")),
         "feature_dim": train_data["x"].shape[-1],
         "wavelet_dim": 0 if "wavelet" not in train_data.files else train_data["wavelet"].shape[-1],
         "future_feature_dim": train_data["future"].shape[-1],
@@ -153,6 +177,7 @@ def _split_series_indices(row_count: int, train_ratio: float, val_ratio: float) 
 def _build_windows(
     features: np.ndarray,
     future_features: np.ndarray,
+    day_of_year_values: np.ndarray,
     target: np.ndarray,
     target_start: int,
     target_end: int,
@@ -160,10 +185,11 @@ def _build_windows(
     output_len: int,
     stride: int,
     use_wavelet: bool,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray]:
     x_windows: list[np.ndarray] = []
     y_windows: list[np.ndarray] = []
     future_feature_windows: list[np.ndarray] = []
+    day_of_year_windows: list[np.ndarray] = []
     wavelet_windows: list[np.ndarray] = []
     max_output_start = target_end - output_len
 
@@ -180,11 +206,31 @@ def _build_windows(
         x_windows.append(features[input_start:output_start])
         y_windows.append(future_target - previous_target_value)
         future_feature_windows.append(future_features[output_start:output_end])
+        day_of_year_windows.append(day_of_year_values[output_start:output_end])
         if use_wavelet:
             wavelet_windows.append(_build_haar_modes(target[input_start:output_start]))
 
     wavelet_array = np.stack(wavelet_windows) if use_wavelet else None
-    return np.stack(x_windows), np.stack(y_windows), np.stack(future_feature_windows), wavelet_array
+    return (
+        np.stack(x_windows),
+        np.stack(y_windows),
+        np.stack(future_feature_windows),
+        wavelet_array,
+        np.stack(day_of_year_windows),
+    )
+
+
+def _fit_day_of_year_prior(day_of_year_windows: np.ndarray, residual_windows: np.ndarray) -> np.ndarray:
+    prior_sum = np.zeros(DAY_OF_YEAR_INDEX_SIZE, dtype=np.float64)
+    prior_count = np.zeros(DAY_OF_YEAR_INDEX_SIZE, dtype=np.float64)
+    np.add.at(prior_sum, day_of_year_windows.reshape(-1), residual_windows.reshape(-1))
+    np.add.at(prior_count, day_of_year_windows.reshape(-1), 1.0)
+    global_mean = residual_windows.mean()
+    return np.divide(prior_sum, prior_count, out=np.full_like(prior_sum, global_mean), where=prior_count > 0)
+
+
+def _lookup_day_of_year_prior(day_of_year_windows: np.ndarray, prior: np.ndarray) -> np.ndarray:
+    return prior[day_of_year_windows]
 
 
 def _build_haar_modes(values: np.ndarray) -> np.ndarray:
@@ -213,11 +259,16 @@ def _save_windows(
     targets: np.ndarray,
     future_features: np.ndarray,
     wavelet_features: np.ndarray | None,
+    seasonal_features: np.ndarray | None,
 ) -> None:
+    arrays = {"x": features, "y": targets, "future": future_features}
+    if seasonal_features is not None:
+        arrays["seasonal"] = seasonal_features
     if wavelet_features is None:
-        np.savez_compressed(path, x=features, y=targets, future=future_features)
+        np.savez_compressed(path, **arrays)
         return
-    np.savez_compressed(path, x=features, y=targets, future=future_features, wavelet=wavelet_features)
+    arrays["wavelet"] = wavelet_features
+    np.savez_compressed(path, **arrays)
 
 
 def _load_optional(data: np.lib.npyio.NpzFile, key: str) -> np.ndarray | None:

@@ -4,9 +4,9 @@
   "input_len": 90,
   "output_len": 90,
   "stride": 1,
-  "seeds": [42, 2024, 3407, 777, 1009],
+  "seeds": [7, 23, 42, 123, 256],
   "deterministic": true,
-  "runs": 1,
+  "runs": 5,
   "logging": {
     "console": true,
     "tensorboard": true,
@@ -62,23 +62,23 @@
   ],
   "train_ratio": 0.7,
   "val_ratio": 0.1,
-  "batch_size": 32,
-  "epochs": 160,
+  "batch_size": 16,
+  "epochs": 240,
   "early_stopping": {
     "enabled": true,
     "patience": 45,
     "min_epochs": 50,
     "min_delta": 0.0005,
-    "monitor": "val_mae"
+    "monitor": "val_mse"
   },
   "loss": "smooth_l1",
   "smooth_l1_beta": 1.0,
-  "learning_rate": 0.0002,
+  "learning_rate": 0.00015,
+  "moving_average_kernel": 25,
   "d_model": 96,
   "nhead": 4,
-  "lstm_layers": 1,
-  "spectral_layers": 1,
-  "decoder_layers": 2,
   "dim_feedforward": 192,
-  "dropout": 0.05
+  "dropout": 0.08,
+  "attention_correction_weight": 0.35,
+  "seasonal_skip_weight": 0.45
 }
