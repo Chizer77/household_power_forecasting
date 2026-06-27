@@ -4,9 +4,9 @@
   "input_len": 90,
   "output_len": 365,
   "stride": 1,
-  "seeds": [42, 2024, 3407, 777,1009],
+  "seeds": [7, 23, 42, 123, 256],
   "deterministic": true,
-  "runs": 1,
+  "runs": 5,
   "logging": {
     "console": true,
     "tensorboard": true,
@@ -51,6 +51,5 @@
   "hidden_size": 256,
   "num_layers": 2,
   "dropout": 0.1,
-  "loss": "mse",
-  "head_type": "decoder"
+  "loss": "mse"
 }

@@ -29,11 +29,9 @@ class TransformerForecaster(nn.Module):
         num_layers: int,
         dim_feedforward: int,
         dropout: float,
-        use_position_encoding: bool = True,
     ) -> None:
         super().__init__()
         self.output_len = output_len
-        self.use_position_encoding = use_position_encoding
         self.input_projection = nn.Linear(feature_dim, d_model)
         self.future_projection = nn.Linear(future_feature_dim, d_model)
         self.history_position = PositionalEncoding(d_model)
@@ -66,17 +64,12 @@ class TransformerForecaster(nn.Module):
         self,
         inputs: torch.Tensor,
         future_features: torch.Tensor,
-        wavelet_features: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        history_states = self.input_projection(inputs)
-        if self.use_position_encoding:
-            # 同一开关控制历史与未来位置编码，保证 short/long 架构一致。
-            history_states = self.history_position(history_states)
+        history_states = self.history_position(self.input_projection(inputs))
         memory = self.encoder(history_states)
         future_queries = self.future_projection(future_features)
         future_queries = future_queries + self.future_queries.expand(inputs.size(0), -1, -1)
-        if self.use_position_encoding:
-            future_queries = self.future_position(future_queries)
+        future_queries = self.future_position(future_queries)
         decoded_steps, _ = self.cross_attention(
             query=future_queries,
             key=memory,
