@@ -1,6 +1,7 @@
 {
   "model": "transformer",
   "task_name": "short",
+  "target_mode": "direct",
   "input_len": 90,
   "output_len": 90,
   "stride": 1,
@@ -36,23 +37,30 @@
     "sin_month",
     "cos_month"
   ],
+  "future_feature_columns": [
+    "is_weekend",
+    "sin_day_of_year",
+    "cos_day_of_year",
+    "sin_month",
+    "cos_month"
+  ],
   "train_ratio": 0.7,
   "val_ratio": 0.1,
   "batch_size": 16,
   "epochs": 240,
   "early_stopping": {
     "enabled": true,
-    "patience": 45,
-    "min_epochs": 50,
+    "patience": 70,
+    "min_epochs": 30,
     "min_delta": 0.0005,
     "monitor": "val_mse"
   },
-  "learning_rate": 0.0002,
+  "learning_rate": 0.0001,
   "d_model": 128,
   "nhead": 4,
   "num_layers": 2,
   "dim_feedforward": 256,
   "dropout": 0.1,
-  "loss": "smooth_l1",
-  "smooth_l1_beta": 1.0
+  "use_wavelet_features": false,
+  "loss": "mse"
 }

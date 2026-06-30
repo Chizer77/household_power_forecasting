@@ -1,6 +1,7 @@
 {
   "model": "improved",
   "task_name": "long",
+  "target_mode": "direct",
   "input_len": 90,
   "output_len": 365,
   "stride": 1,
@@ -30,6 +31,13 @@
     "rain_days_ge_5mm",
     "rain_days_ge_10mm",
     "fog_days",
+    "is_weekend",
+    "sin_day_of_year",
+    "cos_day_of_year",
+    "sin_month",
+    "cos_month"
+  ],
+  "future_feature_columns": [
     "is_weekend",
     "sin_day_of_year",
     "cos_day_of_year",
@@ -67,17 +75,22 @@
   "early_stopping": {
     "enabled": true,
     "patience": 70,
-    "min_epochs": 80,
+    "min_epochs": 50,
     "min_delta": 0.0005,
     "monitor": "val_mse"
   },
   "loss": "mse",
-  "learning_rate": 0.0002,
+  "learning_rate": 0.00015,
   "moving_average_kernel": 25,
+  "wavelet_name": "db4",
+  "wavelet_level": 3,
+  "use_wavelet_features": true,
+  "use_seasonal_prior": true,
   "d_model": 96,
   "nhead": 4,
   "dim_feedforward": 192,
-  "dropout": 0.08,
-  "attention_correction_weight": 0.35,
-  "seasonal_skip_weight": 0.45
+  "dropout": 0.05,
+  "attention_weight": 0.34,
+  "trend_weight": 0.46,
+  "seasonal_prior_weight": 0.20
 }

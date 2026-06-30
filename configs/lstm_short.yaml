@@ -1,6 +1,7 @@
 {
   "model": "lstm",
   "task_name": "short",
+  "target_mode": "direct",
   "input_len": 90,
   "output_len": 90,
   "stride": 1,
@@ -36,6 +37,13 @@
     "sin_month",
     "cos_month"
   ],
+  "future_feature_columns": [
+    "is_weekend",
+    "sin_day_of_year",
+    "cos_day_of_year",
+    "sin_month",
+    "cos_month"
+  ],
   "train_ratio": 0.7,
   "val_ratio": 0.1,
   "batch_size": 16,
@@ -43,13 +51,14 @@
   "early_stopping": {
     "enabled": true,
     "patience": 70,
-    "min_epochs": 80,
+    "min_epochs": 30,
     "min_delta": 0.0005,
     "monitor": "val_mse"
   },
-  "learning_rate": 0.00015,
+  "learning_rate": 0.0001,
   "hidden_size": 256,
   "num_layers": 2,
-  "dropout": 0.1,
+  "dropout": 0.05,
+  "use_wavelet_features": false,
   "loss": "mse"
 }
