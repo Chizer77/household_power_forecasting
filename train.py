@@ -2,8 +2,11 @@ import argparse
 import copy
 import json
 import os
+import queue
 import random
 import sys
+from concurrent.futures import ProcessPoolExecutor
+from multiprocessing import Manager
 from pathlib import Path
 
 import numpy as np
@@ -13,6 +16,7 @@ os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
 import torch
 from torch import nn
 from torch.utils.data import DataLoader
+from tqdm.auto import tqdm
 
 PROJECT_DIR = Path(__file__).resolve().parent
 if str(PROJECT_DIR) not in sys.path:
@@ -21,7 +25,7 @@ if str(PROJECT_DIR) not in sys.path:
 from datasets.sequence_dataset import load_sequence_data, prepare_sequence_data
 from evaluation.metrics import mae, mse, rmse, summarize_metrics
 from evaluation.plots import plot_all_test_predictions
-from models.improved import WaveletSeasonalPriorTransformer
+from models.improved import WaveletSeasonalPriorCrossAttentionNetwork
 from models.lstm import LSTMForecaster
 from models.transformer import TransformerForecaster
 from utils.config import load_config
@@ -43,24 +47,50 @@ def main() -> None:
 
     window_dir = PROJECT_DIR / config["window_dir"]
     if args.rebuild_windows or not (window_dir / "train.npz").exists() or not (window_dir / "val.npz").exists():
-        data_bundle = prepare_sequence_data(config, PROJECT_DIR)
-    else:
-        data_bundle = load_sequence_data(config, PROJECT_DIR)
+        prepare_sequence_data(config, PROJECT_DIR)
 
     output_dir = PROJECT_DIR / config["output_dir"]
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    run_metrics = []
-    for run_index, run_seed in enumerate(_sample_run_seeds(config), start=1):
-        run_dir = output_dir / f"run_{run_index}"
-        run_dir.mkdir(parents=True, exist_ok=True)
-        _set_seed(run_seed, config.get("deterministic", True))
-        run_metrics.append(_train_one_run(config, args.model, data_bundle, run_dir, run_index, run_seed))
+    run_metrics = _train_runs(config, args.model, output_dir)
 
     summary = summarize_metrics(run_metrics)
     summary["runs"] = run_metrics
     (output_dir / "metrics_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(json.dumps(summary, indent=2))
+
+
+def _train_runs(config: dict, model_type: str, output_dir: Path) -> list[dict]:
+    run_specs = [
+        (run_index, run_seed, output_dir / f"run_{run_index}")
+        for run_index, run_seed in enumerate(_sample_run_seeds(config), start=1)
+    ]
+    max_workers = min(int(config.get("parallel_runs", len(run_specs))), len(run_specs))
+    print(f"parallel training enabled | runs={len(run_specs)} | workers={max_workers}", flush=True)
+    with Manager() as manager:
+        progress_queue = manager.Queue()
+        with ProcessPoolExecutor(max_workers=max_workers) as executor:
+            futures = [
+                executor.submit(_train_run_worker, config, model_type, run_dir, run_index, run_seed, progress_queue)
+                for run_index, run_seed, run_dir in run_specs
+            ]
+            run_metrics = _collect_parallel_runs(futures, run_specs, progress_queue, config)
+    return sorted(run_metrics, key=lambda item: item["run_index"])
+
+
+def _train_run_worker(
+    config: dict,
+    model_type: str,
+    run_dir: Path,
+    run_index: int,
+    run_seed: int,
+    progress_queue,
+) -> dict:
+    run_dir.mkdir(parents=True, exist_ok=True)
+    _set_seed(run_seed, config.get("deterministic", True))
+    data_bundle = load_sequence_data(config, PROJECT_DIR)
+    metrics = _train_one_run(config, model_type, data_bundle, run_dir, run_index, run_seed, progress_queue)
+    return {"run_index": run_index, **metrics}
 
 
 def _train_one_run(
@@ -70,8 +100,8 @@ def _train_one_run(
     run_dir: Path,
     run_index: int,
     run_seed: int,
+    progress_queue,
 ) -> dict:
-    _log_run_start(config, run_index, run_dir, run_seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     train_loader = DataLoader(data_bundle["train"], batch_size=config["batch_size"], shuffle=False)
     val_loader = DataLoader(data_bundle["val"], batch_size=config["batch_size"], shuffle=False)
@@ -95,7 +125,7 @@ def _train_one_run(
         validation_metrics = _evaluate_validation(model, val_loader, criterion, data_bundle, device, config)
         val_loss = validation_metrics["val_loss"]
         monitor_score = validation_metrics["monitor_score"]
-        _log_epoch(config, logger, epoch, train_loss, val_loss)
+        _log_epoch(config, logger, epoch, train_loss, val_loss, run_index, run_seed, progress_queue)
 
         checkpoint_metadata = {
             "config": config,
@@ -112,7 +142,8 @@ def _train_one_run(
         last_val_loss = val_loss
         last_checkpoint = checkpoint_metadata
 
-        if monitor_score < best_monitor_score:
+        can_select_checkpoint = epoch >= early_stopping["min_epochs"]
+        if can_select_checkpoint and monitor_score < best_monitor_score:
             best_epoch = epoch
             best_val_loss = val_loss
             best_monitor_score = monitor_score
@@ -122,7 +153,7 @@ def _train_one_run(
             }
 
         if _should_stop_early(early_stopping, monitor_score, epoch):
-            _log_early_stop(config, epoch, best_epoch, best_val_loss)
+            _log_early_stop(epoch, best_epoch, best_val_loss, run_index, run_seed, progress_queue)
             break
 
     if last_checkpoint is not None:
@@ -141,7 +172,14 @@ def _train_one_run(
 
     model.load_state_dict(selected_checkpoint["model_state"])
     torch.save(selected_checkpoint, run_dir / "checkpoint.pt")
-    prediction, target = _predict(model, test_loader, data_bundle["scalers"], data_bundle["target_feature_index"], device)
+    prediction, target = _predict(
+        model,
+        test_loader,
+        data_bundle["scalers"],
+        data_bundle["target_feature_index"],
+        device,
+        config.get("target_mode", "residual"),
+    )
     np.savez_compressed(run_dir / "predictions.npz", prediction=prediction, target=target)
     plot_all_test_predictions(prediction, target, run_dir / "prediction_curve_all_test.png")
 
@@ -177,14 +215,26 @@ def _train_one_epoch(
     loss_sum = 0.0
     sample_count = 0
     for batch in loader:
-        features, targets, future_features, wavelet_features, seasonal_features = _unpack_batch(batch)
+        (
+            features,
+            targets,
+            future_features,
+            wavelet_features,
+            seasonal_features,
+        ) = _unpack_batch(batch)
         features = features.to(device)
         targets = targets.to(device)
         future_features = future_features.to(device)
         wavelet_features = wavelet_features.to(device) if wavelet_features is not None else None
         seasonal_features = seasonal_features.to(device) if seasonal_features is not None else None
         optimizer.zero_grad()
-        predictions = _forward_model(model, features, future_features, wavelet_features, seasonal_features)
+        predictions = _forward_model(
+            model,
+            features,
+            future_features,
+            wavelet_features,
+            seasonal_features,
+        )
         loss = criterion(predictions, targets)
         loss.backward()
         optimizer.step()
@@ -205,20 +255,26 @@ def _build_model(config: dict, model_type: str, data_bundle: dict):
             dropout=config["dropout"],
         )
     if model_type == "improved":
-        return WaveletSeasonalPriorTransformer(
-            feature_dim=data_bundle["feature_dim"],
+        return WaveletSeasonalPriorCrossAttentionNetwork(
+            feature_columns=config["feature_columns"],
+            power_columns=config["power_columns"],
+            weather_columns=config["weather_columns"],
+            history_calendar_columns=config["history_calendar_columns"],
             wavelet_dim=data_bundle["wavelet_dim"],
             future_feature_dim=data_bundle["future_feature_dim"],
             input_len=config["input_len"],
             output_len=config["output_len"],
             target_feature_index=data_bundle["target_feature_index"],
             d_model=config["d_model"],
-            nhead=config["nhead"],
+            nhead=config.get("nhead", 4),
             dim_feedforward=config["dim_feedforward"],
             dropout=config["dropout"],
             moving_average_kernel=config["moving_average_kernel"],
-            attention_correction_weight=config["attention_correction_weight"],
-            seasonal_skip_weight=config["seasonal_skip_weight"],
+            attention_weight=config["attention_weight"],
+            trend_weight=config["trend_weight"],
+            seasonal_prior_weight=config.get("seasonal_prior_weight", 0.0),
+            use_wavelet_features=config.get("use_wavelet_features", False),
+            use_seasonal_prior=config.get("use_seasonal_prior", False),
         )
     return TransformerForecaster(
         feature_dim=data_bundle["feature_dim"],
@@ -238,32 +294,44 @@ def _predict(
     scalers,
     target_feature_index: int,
     device: torch.device,
+    target_mode: str,
 ) -> tuple[np.ndarray, np.ndarray]:
     model.eval()
     predictions = []
     targets = []
     with torch.no_grad():
         for batch in loader:
-            features, scaled_residual_targets, future_features, wavelet_features, seasonal_features = _unpack_batch(batch)
+            (
+                features,
+                scaled_targets,
+                future_features,
+                wavelet_features,
+                seasonal_features,
+            ) = _unpack_batch(batch)
             features_device = features.to(device)
             future_features_device = future_features.to(device)
             wavelet_features_device = wavelet_features.to(device) if wavelet_features is not None else None
             seasonal_features_device = seasonal_features.to(device) if seasonal_features is not None else None
-            scaled_residual_prediction = _forward_model(
+            scaled_prediction = _forward_model(
                 model,
                 features_device,
                 future_features_device,
                 wavelet_features_device,
                 seasonal_features_device,
             ).cpu().numpy()
-            residual_prediction = scalers.inverse_residuals(scaled_residual_prediction)
-            residual_target = scalers.inverse_residuals(scaled_residual_targets.numpy())
-            previous_target_values = scalers.inverse_feature_column(
-                features[:, -1, target_feature_index].numpy(),
-                target_feature_index,
-            )
-            predictions.append(residual_prediction + previous_target_values[:, None])
-            targets.append(residual_target + previous_target_values[:, None])
+            prediction = scalers.inverse_targets(scaled_prediction)
+            target = scalers.inverse_targets(scaled_targets.numpy())
+            if target_mode == "residual":
+                previous_target_values = scalers.inverse_feature_column(
+                    features[:, -1, target_feature_index].numpy(),
+                    target_feature_index,
+                )
+                prediction = prediction + previous_target_values[:, None]
+                target = target + previous_target_values[:, None]
+            elif target_mode != "direct":
+                raise ValueError(f"Unsupported target_mode: {target_mode}")
+            predictions.append(prediction)
+            targets.append(target)
     return np.concatenate(predictions, axis=0), np.concatenate(targets, axis=0)
 
 
@@ -282,31 +350,43 @@ def _evaluate_validation(
     targets_original_scale = []
     with torch.no_grad():
         for batch in loader:
-            features, scaled_residual_targets, future_features, wavelet_features, seasonal_features = _unpack_batch(batch)
+            (
+                features,
+                scaled_targets,
+                future_features,
+                wavelet_features,
+                seasonal_features,
+            ) = _unpack_batch(batch)
             features_device = features.to(device)
-            targets_device = scaled_residual_targets.to(device)
+            targets_device = scaled_targets.to(device)
             future_features_device = future_features.to(device)
             wavelet_features_device = wavelet_features.to(device) if wavelet_features is not None else None
             seasonal_features_device = seasonal_features.to(device) if seasonal_features is not None else None
             batch_size = features_device.size(0)
-            scaled_residual_prediction = _forward_model(
+            scaled_prediction = _forward_model(
                 model,
                 features_device,
                 future_features_device,
                 wavelet_features_device,
                 seasonal_features_device,
             )
-            loss_sum += float(criterion(scaled_residual_prediction, targets_device).item()) * batch_size
+            loss_sum += float(criterion(scaled_prediction, targets_device).item()) * batch_size
             sample_count += batch_size
 
-            residual_prediction = data_bundle["scalers"].inverse_residuals(scaled_residual_prediction.cpu().numpy())
-            residual_target = data_bundle["scalers"].inverse_residuals(scaled_residual_targets.numpy())
-            previous_target_values = data_bundle["scalers"].inverse_feature_column(
-                features[:, -1, data_bundle["target_feature_index"]].numpy(),
-                data_bundle["target_feature_index"],
-            )
-            predictions.append(residual_prediction + previous_target_values[:, None])
-            targets_original_scale.append(residual_target + previous_target_values[:, None])
+            prediction = data_bundle["scalers"].inverse_targets(scaled_prediction.cpu().numpy())
+            target = data_bundle["scalers"].inverse_targets(scaled_targets.numpy())
+            target_mode = config.get("target_mode", "residual")
+            if target_mode == "residual":
+                previous_target_values = data_bundle["scalers"].inverse_feature_column(
+                    features[:, -1, data_bundle["target_feature_index"]].numpy(),
+                    data_bundle["target_feature_index"],
+                )
+                prediction = prediction + previous_target_values[:, None]
+                target = target + previous_target_values[:, None]
+            elif target_mode != "direct":
+                raise ValueError(f"Unsupported target_mode: {target_mode}")
+            predictions.append(prediction)
+            targets_original_scale.append(target)
 
     val_loss = loss_sum / sample_count
     prediction = np.concatenate(predictions, axis=0)
@@ -330,14 +410,25 @@ def _evaluate_validation(
     }
 
 
-def _unpack_batch(batch) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+def _unpack_batch(
+    batch,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor | None,
+    torch.Tensor | None,
+]:
     if len(batch) == 3:
         features, targets, future_features = batch
         return features, targets, future_features, None, None
+    if len(batch) == 4:
+        features, targets, future_features, optional_features = batch
+        return features, targets, future_features, optional_features, None
     if len(batch) == 5:
         features, targets, future_features, wavelet_features, seasonal_features = batch
         return features, targets, future_features, wavelet_features, seasonal_features
-    raise ValueError(f"Expected a baseline batch with 3 items or an improved batch with 5 items, got {len(batch)}.")
+    raise ValueError(f"Expected a batch with 3, 4, or 5 items, got {len(batch)}.")
 
 
 def _forward_model(
@@ -347,8 +438,13 @@ def _forward_model(
     wavelet_features: torch.Tensor | None,
     seasonal_features: torch.Tensor | None,
 ) -> torch.Tensor:
-    if isinstance(model, WaveletSeasonalPriorTransformer):
-        return model(features, future_features, wavelet_features, seasonal_features)
+    if isinstance(model, WaveletSeasonalPriorCrossAttentionNetwork):
+        return model(
+            features,
+            future_features,
+            wavelet_features,
+            seasonal_features,
+        )
     return model(features, future_features)
 
 
@@ -359,6 +455,71 @@ def _create_loss(config: dict) -> nn.Module:
     if loss_name == "smooth_l1":
         return nn.SmoothL1Loss(beta=float(config.get("smooth_l1_beta", 0.5)))
     raise ValueError(f"Unsupported loss: {loss_name}")
+
+
+def _collect_parallel_runs(futures: list, run_specs: list[tuple[int, int, Path]], progress_queue, config: dict) -> list[dict]:
+    progress_bars = _create_progress_bars(run_specs, config)
+    finished_futures = set()
+    run_metrics = []
+
+    try:
+        while len(finished_futures) < len(futures):
+            _drain_progress_queue(progress_queue, progress_bars)
+            for future in futures:
+                if future in finished_futures or not future.done():
+                    continue
+                finished_futures.add(future)
+                run_metrics.append(future.result())
+            if len(finished_futures) < len(futures):
+                try:
+                    event = progress_queue.get(timeout=0.2)
+                    _handle_progress_event(event, progress_bars)
+                except queue.Empty:
+                    pass
+        _drain_progress_queue(progress_queue, progress_bars)
+    finally:
+        for progress_bar in progress_bars.values():
+            progress_bar.close()
+    return run_metrics
+
+
+def _create_progress_bars(run_specs: list[tuple[int, int, Path]], config: dict) -> dict[int, object]:
+    progress_bars = {}
+    total_runs = len(run_specs)
+    for position, (run_index, run_seed, _run_dir) in enumerate(run_specs):
+        progress_bars[run_index] = tqdm(
+            total=config["epochs"],
+            position=position,
+            desc=f"run {run_index}/{total_runs} seed={run_seed}",
+            leave=True,
+            dynamic_ncols=True,
+        )
+    return progress_bars
+
+
+def _drain_progress_queue(progress_queue, progress_bars: dict[int, object]) -> None:
+    while True:
+        try:
+            event = progress_queue.get_nowait()
+        except queue.Empty:
+            return
+        _handle_progress_event(event, progress_bars)
+
+
+def _handle_progress_event(event: dict, progress_bars: dict[int, object]) -> None:
+    event_type = event["type"]
+    run_index = event["run_index"]
+    if event_type == "epoch":
+        progress_bar = progress_bars[run_index]
+        progress_bar.update(event["epoch"] - progress_bar.n)
+        progress_bar.set_postfix(train=f"{event['train_loss']:.4f}", val=f"{event['val_loss']:.4f}")
+        return
+
+    if event_type == "early_stop":
+        progress_bars[run_index].write(
+            f"[run {run_index} seed={event['seed']}] early stopping at epoch {event['epoch']:03d} | "
+            f"best_epoch={event['best_epoch']:03d} | best_val_loss={event['best_val_loss']:.6f}"
+        )
 
 
 def _create_tensorboard_logger(config: dict, run_dir: Path):
@@ -394,13 +555,16 @@ def _should_stop_early(state: dict, monitor_score: float, epoch: int) -> bool:
     if state["monitor"] not in {"val_loss", "val_mae", "val_mse"}:
         raise ValueError(f"Unsupported early stopping monitor: {state['monitor']}")
 
+    if epoch < state["min_epochs"]:
+        return False
+
     if monitor_score < state["best"] - state["min_delta"]:
         state["best"] = monitor_score
         state["wait"] = 0
         return False
 
     state["wait"] += 1
-    return epoch >= state["min_epochs"] and state["wait"] >= state["patience"]
+    return state["wait"] >= state["patience"]
 
 
 def _sample_run_seeds(config: dict) -> list[int]:
@@ -420,43 +584,55 @@ def _set_seed(seed: int, deterministic: bool) -> None:
         torch.backends.cudnn.benchmark = False
 
 
-def _log_run_start(config: dict, run_index: int, run_dir: Path, run_seed: int) -> None:
-    if not config.get("logging", {}).get("console", True):
-        return
-
-    print(
-        f"\n=== start run {run_index}/{config['runs']} | "
-        f"{config['model']} {config['task_name']} | seed={run_seed} | output={run_dir} ===",
-        flush=True,
-    )
-
-
-def _log_epoch(config: dict, logger, epoch: int, train_loss: float, val_loss: float) -> None:
+def _log_epoch(
+    config: dict,
+    logger,
+    epoch: int,
+    train_loss: float,
+    val_loss: float,
+    run_index: int,
+    run_seed: int,
+    progress_queue,
+) -> None:
     logging_config = config.get("logging", {})
     log_interval = logging_config.get("log_interval", 1)
     if epoch % log_interval != 0:
         return
 
-    if logging_config.get("console", True):
-        print(
-            f"epoch {epoch:03d}/{config['epochs']} | "
-            f"train_loss={train_loss:.6f} | val_loss={val_loss:.6f}",
-            flush=True,
-        )
+    progress_queue.put(
+        {
+            "type": "epoch",
+            "run_index": run_index,
+            "seed": run_seed,
+            "epoch": epoch,
+            "epochs": config["epochs"],
+            "train_loss": train_loss,
+            "val_loss": val_loss,
+        }
+    )
 
     if logger is not None:
         logger.add_scalar("loss/train", train_loss, epoch)
         logger.add_scalar("loss/val", val_loss, epoch)
 
 
-def _log_early_stop(config: dict, epoch: int, best_epoch: int, best_val_loss: float) -> None:
-    if not config.get("logging", {}).get("console", True):
-        return
-
-    print(
-        f"early stopping at epoch {epoch:03d} | "
-        f"best_epoch={best_epoch:03d} | best_val_loss={best_val_loss:.6f}",
-        flush=True,
+def _log_early_stop(
+    epoch: int,
+    best_epoch: int,
+    best_val_loss: float,
+    run_index: int,
+    run_seed: int,
+    progress_queue,
+) -> None:
+    progress_queue.put(
+        {
+            "type": "early_stop",
+            "run_index": run_index,
+            "seed": run_seed,
+            "epoch": epoch,
+            "best_epoch": best_epoch,
+            "best_val_loss": best_val_loss,
+        }
     )
 
 
