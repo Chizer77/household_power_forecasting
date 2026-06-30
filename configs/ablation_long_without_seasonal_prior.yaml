@@ -1,0 +1,102 @@
+{
+  "model": "improved",
+  "task_name": "long",
+  "target_mode": "direct",
+  "input_len": 90,
+  "output_len": 365,
+  "stride": 1,
+  "seeds": [
+    7,
+    23,
+    42,
+    123,
+    256
+  ],
+  "deterministic": true,
+  "runs": 5,
+  "logging": {
+    "console": true,
+    "tensorboard": true,
+    "log_interval": 1
+  },
+  "data_path": "data/processed/daily_merged.csv",
+  "window_dir": "data/processed/windows/ablations/long_without_seasonal_prior",
+  "output_dir": "outputs/ablations/long_without_seasonal_prior",
+  "target_column": "global_active_power",
+  "feature_columns": [
+    "global_active_power",
+    "global_reactive_power",
+    "voltage",
+    "global_intensity",
+    "sub_metering_1",
+    "sub_metering_2",
+    "sub_metering_3",
+    "sub_metering_remainder",
+    "rr",
+    "rain_days_ge_1mm",
+    "rain_days_ge_5mm",
+    "rain_days_ge_10mm",
+    "fog_days",
+    "is_weekend",
+    "sin_day_of_year",
+    "cos_day_of_year",
+    "sin_month",
+    "cos_month"
+  ],
+  "future_feature_columns": [
+    "is_weekend",
+    "sin_day_of_year",
+    "cos_day_of_year",
+    "sin_month",
+    "cos_month"
+  ],
+  "power_columns": [
+    "global_active_power",
+    "global_reactive_power",
+    "voltage",
+    "global_intensity",
+    "sub_metering_1",
+    "sub_metering_2",
+    "sub_metering_3",
+    "sub_metering_remainder"
+  ],
+  "weather_columns": [
+    "rr",
+    "rain_days_ge_1mm",
+    "rain_days_ge_5mm",
+    "rain_days_ge_10mm",
+    "fog_days"
+  ],
+  "history_calendar_columns": [
+    "is_weekend",
+    "sin_day_of_year",
+    "cos_day_of_year",
+    "sin_month",
+    "cos_month"
+  ],
+  "train_ratio": 0.47,
+  "val_ratio": 0.26,
+  "batch_size": 16,
+  "epochs": 240,
+  "early_stopping": {
+    "enabled": true,
+    "patience": 70,
+    "min_epochs": 50,
+    "min_delta": 0.0005,
+    "monitor": "val_mse"
+  },
+  "loss": "mse",
+  "learning_rate": 0.00015,
+  "moving_average_kernel": 25,
+  "wavelet_name": "db4",
+  "wavelet_level": 3,
+  "use_wavelet_features": true,
+  "use_seasonal_prior": false,
+  "d_model": 96,
+  "nhead": 4,
+  "dim_feedforward": 192,
+  "dropout": 0.05,
+  "attention_weight": 0.425,
+  "trend_weight": 0.575,
+  "seasonal_prior_weight": 0.0
+}
