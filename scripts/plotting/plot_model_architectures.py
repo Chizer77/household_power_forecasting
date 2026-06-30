@@ -192,7 +192,7 @@ def _draw_transformer_baseline(axis, offset_x: float) -> None:
 
 def _plot_improved(output_path: Path) -> None:
     figure, axis = _new_canvas(11.5, 8.4)
-    _panel(axis, 0.35, 0.35, 10.8, 7.75, BLUE, "改进模型：Wavelet-Seasonal Prior Transformer")
+    _panel(axis, 0.35, 0.35, 10.8, 7.75, BLUE, "改进模型：Wavelet Mode Cross-Attention Forecaster")
 
     _box(axis, 2.1, 7.05, 2.9, 0.62, "历史目标序列\nGlobal Active Power", BLUE, BLUE_FILL, fontsize=8)
     _box(axis, 2.1, 6.0, 2.85, 0.7, "移动平均分解\nTrend / Seasonal", GREEN, GREEN_FILL, fontsize=8)
@@ -206,12 +206,11 @@ def _plot_improved(output_path: Path) -> None:
     _box(axis, 8.95, 5.25, 2.85, 0.72, "Future Projection\n+ 历史上下文", ORANGE, ORANGE_FILL, fontsize=8)
 
     _box(axis, 5.45, 3.8, 2.55, 0.7, "Component Gate\n趋势/季节动态权重", GREEN, GREEN_FILL, fontsize=8)
-    _box(axis, 8.95, 3.8, 2.55, 0.7, "Cross-Attention\nQ=未来, K/V=历史+小波", GREEN, GREEN_FILL, fontsize=8)
-    _box(axis, 8.95, 2.65, 2.45, 0.65, "Attention\nCorrection", GREEN, GREEN_FILL, fontsize=8)
+    _box(axis, 8.95, 3.8, 2.55, 0.7, "Residual Head\n非线性修正", GREEN, GREEN_FILL, fontsize=8)
     _box(axis, 2.1, 3.55, 2.75, 0.7, "季节先验\nDay-of-Year Prior", ORANGE, ORANGE_FILL, fontsize=8)
     _box(axis, 2.1, 2.55, 2.25, 0.65, "Seasonal Gate\n先验跳连", GREEN, GREEN_FILL, fontsize=8)
 
-    _box(axis, 5.45, 1.75, 4.55, 0.72, "融合残差预测 Δŷ\nGate(Trend, Seasonal) + Correction + Attention + Prior", GRAY, GRAY_FILL, fontsize=8)
+    _box(axis, 5.45, 1.75, 4.55, 0.72, "融合残差预测 Δŷ\nGate(Trend, Seasonal) + Correction + Prior", GRAY, GRAY_FILL, fontsize=8)
     _box(axis, 5.45, 0.85, 4.6, 0.58, "最终预测 ŷ = 历史窗口最后一天观测值 + Δŷ", GRAY, GRAY_FILL, fontsize=8)
     _box(axis, 9.7, 1.75, 1.45, 0.72, "H = 90 / 365\n共享结构", GREEN, "#f7fff2", fontsize=7, dashed=True)
 
@@ -224,8 +223,7 @@ def _plot_improved(output_path: Path) -> None:
     _arrow(axis, (5.45, 4.62), (5.45, 4.16))
     _arrow(axis, (8.95, 4.9), (8.95, 4.16))
     _arrow(axis, (5.45, 3.45), (5.45, 2.12))
-    _arrow(axis, (8.95, 3.45), (8.95, 3.0))
-    _arrow(axis, (8.95, 2.34), (6.95, 1.95))
+    _elbow_arrow(axis, (8.95, 3.45), (6.95, 1.95))
     _arrow(axis, (2.1, 3.2), (2.1, 2.88))
     _elbow_arrow(axis, (2.1, 2.22), (4.0, 1.75))
     _elbow_arrow(axis, (1.15, 4.62), (4.2, 1.85))
