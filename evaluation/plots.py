@@ -8,6 +8,26 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 
+def _set_publication_style() -> None:
+    plt.rcParams.update(
+        {
+            "font.family": "serif",
+            "font.serif": ["Times New Roman", "DejaVu Serif", "SimSun"],
+            "font.size": 9,
+            "axes.titlesize": 10,
+            "axes.titleweight": "bold",
+            "axes.labelsize": 9,
+            "legend.fontsize": 8,
+            "figure.dpi": 300,
+            "savefig.dpi": 300,
+            "savefig.bbox": "tight",
+            "axes.linewidth": 0.8,
+            "xtick.labelsize": 8,
+            "ytick.labelsize": 8,
+        }
+    )
+
+
 def plot_all_test_predictions(
     prediction: np.ndarray,
     target: np.ndarray,
@@ -18,31 +38,46 @@ def plot_all_test_predictions(
 
 
 def plot_prediction_band(summary: dict[str, np.ndarray], output_path: Path) -> None:
+    _set_publication_style()
     output_path.parent.mkdir(parents=True, exist_ok=True)
     steps = np.arange(len(summary["target"]))
     lower_bound = summary["prediction_median"] - summary["prediction_std"]
     upper_bound = summary["prediction_median"] + summary["prediction_std"]
     truth_color = "#1f2937"
-    prediction_color = "#2563eb"
+    prediction_color = "#059669"
 
-    figure, axis = plt.subplots(figsize=(12, 5))
-    axis.plot(steps, summary["target"], label="ground truth", color=truth_color, linewidth=1.5)
-    axis.plot(steps, summary["prediction_median"], label="prediction median", color=prediction_color, linewidth=1.3)
+    figure, axis = plt.subplots(figsize=(6.8, 4.2))
+    axis.plot(steps, summary["target"], label="Ground Truth", color=truth_color, linewidth=0.85, alpha=0.85, zorder=1)
     axis.fill_between(
         steps,
         lower_bound,
         upper_bound,
         color=prediction_color,
-        alpha=0.18,
-        label="prediction +/- 1 std",
+        alpha=0.22,
+        linewidth=0,
+        label=r"Prediction $\pm$ 1 std",
+        zorder=2,
     )
-    axis.set_xlabel("test day index")
-    axis.set_ylabel("global active power")
-    axis.grid(True, alpha=0.3)
-    axis.legend()
+    axis.plot(steps, summary["prediction_median"], label="Prediction", color=prediction_color, linewidth=1.0, zorder=4)
+    axis.set_xlabel("Test Day")
+    axis.set_ylabel("Global active power (kWh)")
+    _set_y_margin(axis, [summary["target"], lower_bound, upper_bound])
+    axis.spines["top"].set_visible(False)
+    axis.spines["right"].set_visible(False)
+    axis.grid(axis="y", alpha=0.18, linewidth=0.6)
+    axis.grid(axis="x", alpha=0.08, linewidth=0.5)
+    axis.legend(ncol=3, loc="upper center", bbox_to_anchor=(0.5, 1.22), frameon=False, handlelength=2.2)
     figure.tight_layout()
-    figure.savefig(output_path, dpi=180)
+    figure.savefig(output_path, dpi=300)
     plt.close(figure)
+
+
+def _set_y_margin(axis, series_list: list[np.ndarray]) -> None:
+    values = np.concatenate([np.asarray(series, dtype=float) for series in series_list])
+    y_min = float(np.nanmin(values))
+    y_max = float(np.nanmax(values))
+    padding = max((y_max - y_min) * 0.08, 0.12)
+    axis.set_ylim(y_min - padding, y_max + padding)
 
 
 def _summarize_overlapping_windows(
